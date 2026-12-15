@@ -19,11 +19,13 @@ var index_default = {
     try {
       const adminResponse = await adminRoutes(request, env);
       if (adminResponse) return adminResponse;
+      let scopedActor = null;
       // Temporary fail-closed guard until record-level authorization is integrated.
       const deny = (status=403) => new Response(JSON.stringify({error:"Acesso não autorizado."}), {status,headers:{...corsHeaders,"Content-Type":"application/json","Cache-Control":"no-store"}});
       if (parts[0] === "api" && (parts[1] === "store" || parts[1] === "assessment" || parts[1] === "account")) {
         const actor = await accessContext(request, env);
         if (!actor) return deny(401);
+        scopedActor = actor;
         if (parts[1] === "account") {
           if (url.pathname === "/api/account/admins" || url.pathname === "/api/account/users/password") {
             if (!actor.superAdmin) return deny();
@@ -38,7 +40,10 @@ var index_default = {
           if (table === "users" && request.method === "DELETE") return deny();
           // Legacy global queries and generic writes are not safe for delegated roles.
           if (!actor.superAdmin) {
-            if (!(actor.role === "student" && table === "users" && request.method === "GET")) return deny();
+            const read = request.method === "GET";
+            const workoutTables = ["workouts","workout-sessions","workout-starts","completions","workout-completions"];
+            const staffRead = actor.role === "teacher" || can(actor,"workouts.view");
+            if (!(read && ((table === "users") || (workoutTables.includes(table) && (actor.role === "student" || staffRead))))) return deny();
           }
           if (["packages","payments"].includes(table)) return deny();
         }
@@ -283,7 +288,12 @@ var index_default = {
         if (!allowedTables.includes(table)) {
           return new Response(JSON.stringify({ error: "Tabela inv\xE1lida" }), { status: 400, headers: corsHeaders });
         }
-        const userActor = table === "users" ? await authenticatedUser(request, env) : null;
+        const userActor = table === "users" ? scopedActor : null;
+        const studentScope = (column) => {
+          if (scopedActor.superAdmin || can(scopedActor,"workouts.view")) return {sql:"1=1",args:[]};
+          if (scopedActor.role === "teacher") return {sql:column+" IN (SELECT id FROM users WHERE role='student' AND teacher_id=?)",args:[scopedActor.id]};
+          return {sql:column+" = ?",args:[scopedActor.id]};
+        };
         if (table === "users" && !userActor) {
           return new Response(JSON.stringify({ error: "Fa\xE7a login para acessar os dados dos alunos." }), {
             status: 401,
@@ -297,9 +307,20 @@ var index_default = {
               headers: { ...corsHeaders, "Content-Type": "application/json" }
             });
           }
-          const usersQuery = userActor.role === "student" ? env.DB.prepare("SELECT id, name, email, role, status FROM users WHERE id = ? ORDER BY rowid").bind(userActor.id) : env.DB.prepare("SELECT id, name, email, role, status FROM users ORDER BY rowid");
+          const actor = scopedActor;
+          const clauses = ["id = ?"];
+          const args = [actor.id];
+          if (actor.superAdmin) { clauses.push("1=1"); }
+          else if (actor.role === "teacher") { clauses.push("(role='student' AND teacher_id=?)"); args.push(actor.id); }
+          else if (actor.role === "admin") {
+            if (can(actor,"students.view")) clauses.push("role='student'");
+            if (can(actor,"teachers.view")) clauses.push("role='teacher'");
+            if (can(actor,"users.view")) clauses.push("role='admin'");
+          }
+          const where = clauses.join(" OR ");
+          const usersQuery = env.DB.prepare("SELECT id,name,email,role,status FROM users WHERE "+where+" ORDER BY rowid").bind(...args);
           const { results } = await usersQuery.all();
-          const profilesQuery = userActor.role === "student" ? env.DB.prepare("SELECT user_id, address, phone, height_cm, weight_kg, birth_date, growth_reference_sex, shoulder_cm, chest_cm, arm_cm, forearm_cm, waist_cm, hip_cm, thigh_cm, photo FROM user_profiles WHERE user_id = ?").bind(userActor.id) : env.DB.prepare("SELECT user_id, address, phone, height_cm, weight_kg, birth_date, growth_reference_sex, shoulder_cm, chest_cm, arm_cm, forearm_cm, waist_cm, hip_cm, thigh_cm, photo FROM user_profiles");
+          const profilesQuery = env.DB.prepare("SELECT user_id,address,phone,height_cm,weight_kg,birth_date,growth_reference_sex,shoulder_cm,chest_cm,arm_cm,forearm_cm,waist_cm,hip_cm,thigh_cm,photo FROM user_profiles WHERE user_id IN (SELECT id FROM users WHERE "+where+")").bind(...args);
           const { results: profiles } = await profilesQuery.all();
           const profilesByUser = new Map(profiles.map((profile) => [profile.user_id, profile]));
           return new Response(JSON.stringify(results.map((user) => ({
@@ -522,9 +543,10 @@ var index_default = {
           } }), { status: 201, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         if (table === "workout-sessions" && request.method === "GET") {
+          const scope = studentScope("ws.student_id");
           const { results } = await env.DB.prepare(
-            "SELECT ws.id, ws.student_id, ws.workout_id, ws.started_at, ws.completed_at, w.title AS workout_title FROM workout_sessions ws LEFT JOIN workouts w ON w.id = ws.workout_id ORDER BY ws.started_at DESC, ws.rowid DESC"
-          ).all();
+            "SELECT ws.id, ws.student_id, ws.workout_id, ws.started_at, ws.completed_at, w.title AS workout_title FROM workout_sessions ws LEFT JOIN workouts w ON w.id = ws.workout_id WHERE "+scope.sql+" ORDER BY ws.started_at DESC, ws.rowid DESC"
+          ).bind(...scope.args).all();
           return new Response(JSON.stringify(results.map((row) => ({
             id: row.id,
             userId: row.student_id,
@@ -594,9 +616,10 @@ var index_default = {
           } }), { status: 201, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         if (table === "workout-starts" && request.method === "GET") {
+          const scope = studentScope("student_id");
           const { results } = await env.DB.prepare(
-            "SELECT id, student_id, workout_id, started_at FROM workout_starts ORDER BY started_at"
-          ).all();
+            "SELECT id, student_id, workout_id, started_at FROM workout_starts WHERE "+scope.sql+" ORDER BY started_at"
+          ).bind(...scope.args).all();
           return new Response(JSON.stringify(results.map((row) => ({
             id: row.id,
             userId: row.student_id,
@@ -642,9 +665,10 @@ var index_default = {
           } }), { status: 201, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         if (table === "completions" && request.method === "GET") {
+          const scope = studentScope("ec.student_id");
           const { results } = await env.DB.prepare(
-            "SELECT ec.student_id, ec.exercise_id, ec.completed_at, e.workout_id FROM exercise_completions ec JOIN exercises e ON e.id = ec.exercise_id"
-          ).all();
+            "SELECT ec.student_id, ec.exercise_id, ec.completed_at, e.workout_id FROM exercise_completions ec JOIN exercises e ON e.id = ec.exercise_id WHERE "+scope.sql
+          ).bind(...scope.args).all();
           const items = results.map((row) => ({
             id: `${row.student_id}:${row.exercise_id}`,
             userId: row.student_id,
@@ -708,9 +732,10 @@ var index_default = {
           return new Response(JSON.stringify({ success: true }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         if (table === "workout-completions" && request.method === "GET") {
+          const scope = studentScope("wc.student_id");
           const { results } = await env.DB.prepare(
-            "SELECT wc.id, wc.student_id, wc.workout_id, wc.completed_at, ws.started_at FROM workout_completions wc LEFT JOIN workout_starts ws ON ws.student_id = wc.student_id AND ws.workout_id = wc.workout_id ORDER BY wc.completed_at"
-          ).all();
+            "SELECT wc.id, wc.student_id, wc.workout_id, wc.completed_at, ws.started_at FROM workout_completions wc LEFT JOIN workout_starts ws ON ws.student_id = wc.student_id AND ws.workout_id = wc.workout_id WHERE "+scope.sql+" ORDER BY wc.completed_at"
+          ).bind(...scope.args).all();
           return new Response(JSON.stringify(results.map((row) => ({
             id: row.id,
             userId: row.student_id,
@@ -762,12 +787,13 @@ var index_default = {
           } }), { status: 201, headers: { ...corsHeaders, "Content-Type": "application/json" } });
         }
         if (table === "workouts" && request.method === "GET") {
+          const scope = studentScope("student_id");
           const { results: workouts } = await env.DB.prepare(
-            "SELECT id, student_id, teacher_id, title, training_day, instructions, active, created_at FROM workouts ORDER BY created_at ASC, rowid ASC"
-          ).all();
+            "SELECT id, student_id, teacher_id, title, training_day, instructions, active, created_at FROM workouts WHERE "+scope.sql+" ORDER BY created_at ASC, rowid ASC"
+          ).bind(...scope.args).all();
           const { results: exercises } = await env.DB.prepare(
-            "SELECT id, workout_id, name, sets, reps, rest_seconds, video_url, sort_order FROM exercises ORDER BY sort_order"
-          ).all();
+            "SELECT id, workout_id, name, sets, reps, rest_seconds, video_url, sort_order FROM exercises WHERE workout_id IN (SELECT id FROM workouts WHERE "+scope.sql+") ORDER BY sort_order"
+          ).bind(...scope.args).all();
           const exercisesByWorkout = /* @__PURE__ */ new Map();
           for (const exercise of exercises) {
             const list = exercisesByWorkout.get(exercise.workout_id) || [];
