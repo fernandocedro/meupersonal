@@ -43,7 +43,11 @@ var index_default = {
             const read = request.method === "GET";
             const workoutTables = ["workouts","workout-sessions","workout-starts","completions","workout-completions"];
             const staffRead = actor.role === "teacher" || can(actor,"workouts.view");
-            if (!(read && ((table === "users") || (workoutTables.includes(table) && (actor.role === "student" || staffRead))))) return deny();
+            const ownTraining = actor.role === "student" && (
+              (request.method === "POST" && ["exercise-loads","workout-starts","completions","workout-completions"].includes(table)) ||
+              (request.method === "DELETE" && table === "completions") ||
+              (read && table === "exercise-loads"));
+            if (!(ownTraining || (read && ((table === "users") || (workoutTables.includes(table) && (actor.role === "student" || staffRead)))))) return deny();
           }
           if (["packages","payments"].includes(table)) return deny();
         }
@@ -558,6 +562,7 @@ var index_default = {
         }
         if (table === "exercise-loads" && request.method === "GET") {
           const studentId = url.searchParams.get("userId");
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           if (!studentId) {
             return new Response(JSON.stringify({ error: "Informe o aluno para consultar os pesos." }), {
               status: 400,
@@ -580,6 +585,7 @@ var index_default = {
           const body = await request.json();
           const item = body && typeof body === "object" && !Array.isArray(body) ? body : {};
           const studentId = String(item.userId || "").trim();
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           const workoutId = String(item.workoutId || "").trim();
           const exerciseId = String(item.exerciseId || "").trim();
           const validWeightType = item.weightKg === null || typeof item.weightKg === "number" || typeof item.weightKg === "string";
@@ -630,6 +636,7 @@ var index_default = {
         if (table === "workout-starts" && request.method === "POST") {
           const item = await request.json();
           const studentId = String(item.studentId || item.userId || "").trim();
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           const workoutId = String(item.workoutId || "").trim();
           const workout = await env.DB.prepare(
             "SELECT id FROM workouts WHERE id = ? AND student_id = ? AND active = 1"
@@ -681,6 +688,7 @@ var index_default = {
         if (table === "completions" && request.method === "POST") {
           const item = await request.json();
           const studentId = String(item.userId || "").trim();
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           const exerciseId = String(item.exerciseId || "").trim();
           if (!studentId || !exerciseId) {
             return new Response(JSON.stringify({ error: "Aluno e exerc\xEDcio s\xE3o obrigat\xF3rios." }), {
@@ -725,6 +733,7 @@ var index_default = {
             });
           }
           const studentId = targetId.slice(0, separator);
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           const exerciseId = targetId.slice(separator + 1);
           await env.DB.prepare(
             "DELETE FROM exercise_completions WHERE student_id = ? AND exercise_id = ?"
@@ -747,6 +756,7 @@ var index_default = {
         if (table === "workout-completions" && request.method === "POST") {
           const item = await request.json();
           const studentId = String(item.studentId || item.userId || "").trim();
+          if (scopedActor.role === "student" && studentId !== scopedActor.id) return deny();
           const workoutId = String(item.workoutId || "").trim();
           if (!studentId || !workoutId) {
             return new Response(JSON.stringify({ error: "Aluno e treino s\xE3o obrigat\xF3rios." }), {
